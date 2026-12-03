@@ -5,6 +5,7 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_cc_benchmark_binary",
     "envoy_extension_cc_mock",
     "envoy_extension_cc_test",
 )
@@ -129,5 +130,23 @@ envoy_cc_test_library(
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/strings",
         "@xds//xds/type/matcher/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_cc_benchmark_binary(
+    name = "principal_index_speed_test",
+    srcs = ["principal_index_speed_test.cc"],
+    extension_names = ["envoy.filters.http.rbac"],
+    tags = ["skip_on_windows"],
+    deps = [
+        "//source/common/memory:stats_lib",
+        "//source/extensions/filters/common/rbac:matchers_lib",
+        "//test/mocks/network:network_mocks",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/mocks/ssl:ssl_mocks",
+        "//test/mocks/stream_info:stream_info_mocks",
+        "//test/test_common:utility_lib",
+        "@benchmark",
+        "@envoy_api//envoy/config/rbac/v3:pkg_cc_proto",
     ],
 )

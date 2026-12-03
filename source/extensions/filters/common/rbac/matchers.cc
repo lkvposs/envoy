@@ -1,5 +1,7 @@
 #include "source/extensions/filters/common/rbac/matchers.h"
 
+#include <algorithm>
+
 #include "envoy/common/exception.h"
 #include "envoy/config/rbac/v3/rbac.pb.h"
 #include "envoy/upstream/upstream.h"
@@ -163,17 +165,102 @@ OrMatcher::OrMatcher(const Protobuf::RepeatedPtrField<envoy::config::rbac::v3::P
   }
 }
 
+namespace {
+
+// A custom principal may have side effects, so a list containing one keeps its evaluation order.
+bool containsCustomPrincipal(const envoy::config::rbac::v3::Principal& principal) {
+  switch (principal.identifier_case()) {
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kCustom:
+    return true;
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kAndIds:
+    return std::any_of(principal.and_ids().ids().begin(), principal.and_ids().ids().end(),
+                       containsCustomPrincipal);
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kOrIds:
+    return std::any_of(principal.or_ids().ids().begin(), principal.or_ids().ids().end(),
+                       containsCustomPrincipal);
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kNotId:
+    return containsCustomPrincipal(principal.not_id());
+  default:
+    return false;
+  }
+}
+
+} // namespace
+
+bool AuthenticatedPrincipalIndex::add(const envoy::config::rbac::v3::Principal& principal) {
+  if (principal.identifier_case() !=
+          envoy::config::rbac::v3::Principal::IdentifierCase::kAuthenticated ||
+      !principal.authenticated().has_principal_name()) {
+    return false;
+  }
+
+  const auto& name = principal.authenticated().principal_name();
+  if (name.ignore_case()) {
+    return false;
+  }
+
+  switch (name.match_pattern_case()) {
+  case envoy::type::matcher::v3::StringMatcher::MatchPatternCase::kExact:
+    exact_.insert(name.exact());
+    return true;
+  case envoy::type::matcher::v3::StringMatcher::MatchPatternCase::kPrefix:
+    prefixes_.add(name.prefix(), true);
+    has_prefixes_ = true;
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool AuthenticatedPrincipalIndex::matches(const Network::Connection& connection) const {
+  const auto& ssl = connection.ssl();
+  if (!ssl) {
+    return false;
+  }
+
+  // Same field order as AuthenticatedMatcher, so a URI SAN match never reads the other fields.
+  for (const std::string& uri : ssl->uriSanPeerCertificate()) {
+    if (matches(uri)) {
+      return true;
+    }
+  }
+  for (const std::string& dns : ssl->dnsSansPeerCertificate()) {
+    if (matches(dns)) {
+      return true;
+    }
+  }
+  return matches(ssl->subjectPeerCertificate());
+}
+
+bool AuthenticatedPrincipalIndex::matches(absl::string_view value) const {
+  return exact_.contains(value) || (has_prefixes_ && prefixes_.findLongestPrefix(value));
+}
+
 OrMatcher::OrMatcher(const Protobuf::RepeatedPtrField<envoy::config::rbac::v3::Principal>& ids,
                      Server::Configuration::CommonFactoryContext& context) {
+  const bool use_index = std::none_of(ids.begin(), ids.end(), containsCustomPrincipal);
+  auto index = std::make_unique<AuthenticatedPrincipalIndex>();
+
   matchers_.reserve(ids.size());
   for (const auto& id : ids) {
+    if (use_index && index->add(id)) {
+      continue;
+    }
     matchers_.emplace_back(Matcher::create(id, context));
+  }
+
+  if (!index->empty()) {
+    principal_index_ = std::move(index);
   }
 }
 
 bool OrMatcher::matches(const Network::Connection& connection,
                         const Envoy::Http::RequestHeaderMap& headers,
                         const StreamInfo::StreamInfo& info) const {
+  if (principal_index_ != nullptr && principal_index_->matches(connection)) {
+    return true;
+  }
+
   for (const auto& matcher : matchers_) {
     if (matcher->matches(connection, headers, info)) {
       return true;

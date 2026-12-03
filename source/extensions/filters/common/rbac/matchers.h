@@ -8,6 +8,7 @@
 #include "envoy/type/matcher/v3/string.pb.h"
 
 #include "source/common/common/matchers.h"
+#include "source/common/common/radix_tree.h"
 #include "source/common/http/header_utility.h"
 #include "source/common/network/cidr_range.h"
 #include "source/common/network/lc_trie.h"
@@ -15,6 +16,7 @@
 #include "source/extensions/filters/common/rbac/matcher_interface.h"
 #include "source/extensions/path/match/uri_template/uri_template_match.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "cel/expr/syntax.pb.h"
 
 namespace Envoy {
@@ -54,6 +56,31 @@ private:
 };
 
 /**
+ * Matches authenticated principals whose principal name is a case-sensitive exact or prefix
+ * match. Each certificate field costs one hash lookup and one prefix tree walk, however many
+ * principals were added.
+ */
+class AuthenticatedPrincipalIndex {
+public:
+  /**
+   * Adds the principal if the index can match it.
+   * @return whether the principal was added.
+   */
+  bool add(const envoy::config::rbac::v3::Principal& principal);
+
+  bool empty() const { return exact_.empty() && !has_prefixes_; }
+
+  bool matches(const Network::Connection& connection) const;
+
+private:
+  bool matches(absl::string_view value) const;
+
+  absl::flat_hash_set<std::string> exact_;
+  RadixTree<bool> prefixes_;
+  bool has_prefixes_{false};
+};
+
+/**
  * A composite matcher where only one sub-matcher must match for this to return true. Evaluation
  * short-circuits on the first match.
  */
@@ -76,6 +103,7 @@ public:
                const StreamInfo::StreamInfo&) const override;
 
 private:
+  std::unique_ptr<const AuthenticatedPrincipalIndex> principal_index_;
   std::vector<MatcherConstPtr> matchers_;
 };
 
